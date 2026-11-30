@@ -68,6 +68,10 @@ ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
+tasks.matching { it.name == "kspReleaseKotlin" }.configureEach {
+    mustRunAfter("kspDebugKotlin")
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

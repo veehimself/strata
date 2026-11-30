@@ -14,6 +14,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Guards against the "saved an HTML page instead of the font" bug that
+      # shipped a crashing APK: aapt2 packs any bytes as a font resource, so a
+      # fake .ttf only blows up at runtime. Optional step - delete if unwanted.
+      - name: Validate bundled font files
+        run: |
+          shopt -s nullglob
+          files=(app/src/main/res/font/*.ttf)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No .ttf files found in app/src/main/res/font"
+            exit 1
+          fi
+          bad=0
+          for f in "${files[@]}"; do
+            magic="$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')"
+            case "$magic" in
+              00010000|4f54544f|74727565) ;; # TrueType / OpenType-CFF / Apple TrueType
+              *)
+                echo "::error file=$f::Not a font file (sfnt magic: '${magic:-<empty>}')."
+                echo "Re-download the font properly (click Raw on GitHub); do not 'Save page as'."
+                bad=1
+                ;;
+            esac
+          done
+          exit $bad
+
       - name: Extract release notes from CHANGELOG.md
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
@@ -47,7 +72,13 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
 
-      - name: Test and build release APK
+      # Split into two separate Gradle invocations: running
+      # "testDebugUnitTest assembleRelease" as one command lets Gradle execute
+      # kspDebugKotlin and kspReleaseKotlin in parallel, and both export Room's
+      # schema JSON to the same file - the loser fails with
+      # "IllegalStateException: Empty schema file". Two invocations cannot
+      # overlap. (app/build.gradle.kts also enforces ordering as a second net.)
+      - name: Run unit tests (debug)
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/release.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -55,7 +86,20 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          gradle testDebugUnitTest assembleRelease \
+          gradle testDebugUnitTest \
+            -PversionName="$VERSION" \
+            -PversionCode="$GITHUB_RUN_NUMBER" \
+            --stacktrace
+
+      - name: Build release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          gradle assembleRelease \
             -PversionName="$VERSION" \
             -PversionCode="$GITHUB_RUN_NUMBER" \
             --stacktrace
