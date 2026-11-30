@@ -70,6 +70,16 @@ object EditorActions {
         return v.copy(text = out, selection = selection)
     }
 
+    /** Flips a task between "[ ]" and "[x]". [markIndex] is the index of the character inside the brackets. */
+    fun toggleTodo(v: TextFieldValue, markIndex: Int): TextFieldValue {
+        if (markIndex !in v.text.indices) return v
+        val next = if (v.text[markIndex] == ' ') "x" else " "
+        return v.copy(
+            text = v.text.replaceRange(markIndex, markIndex + 1, next),
+            composition = null,
+        )
+    }
+
     fun insert(v: TextFieldValue, text: String, cursorBack: Int = 0): TextFieldValue {
         val s = v.selection.min
         val e = v.selection.max

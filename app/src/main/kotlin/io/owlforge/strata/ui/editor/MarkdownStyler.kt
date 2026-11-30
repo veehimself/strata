@@ -18,26 +18,51 @@ import io.owlforge.strata.ui.theme.CodeFont
 import io.owlforge.strata.ui.theme.CodeFontFeatures
 import io.owlforge.strata.ui.theme.StrataColors
 
-/** A horizontal rule line: where it starts in the text and which line number it is. */
-data class RuleLine(val offset: Int, val line: Int)
+/** A task-list box. Offsets are in the displayed text; [markIndex] is the index of the space or x in the source. */
+data class CheckBox(val start: Int, val end: Int, val checked: Boolean, val markIndex: Int)
 
-/**
- * Styles markdown as you type. Every substitution keeps the text the same length
- * (a list marker becomes a bullet character one-for-one), so the offset mapping stays the identity.
- *
- * [knownTitles] holds lowercase note titles, used to colour resolved and unresolved wikilinks.
- * [cursorLine] is the line being edited; a horizontal rule shows its raw "---" there.
- */
+/** A tappable wikilink. Offsets are in the displayed text, [end] is exclusive. */
+data class LinkSpan(val target: String, val start: Int, val end: Int)
+
+/** The result of rendering a note: what to display, plus what the editor must draw or hit-test on top. */
+class Rendered(
+    val source: String,
+    val display: AnnotatedString,
+    val map: OffsetMap,
+    /** Displayed offsets of horizontal rules to draw as lines. */
+    val rules: List<Int>,
+    val boxes: List<CheckBox>,
+    val links: List<LinkSpan>,
+)
+
 class MarkdownTransformation(
     private val colors: StrataColors,
     private val knownTitles: Set<String>,
-    private val cursorLine: Int,
+    /** Lines being edited. They keep their raw markdown. */
+    private val active: IntRange,
 ) : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText =
-        TransformedText(
-            MarkdownStyler.style(text.text, colors, knownTitles, cursorLine),
-            OffsetMapping.Identity,
+
+    private var cached: Pair<Rendered, TransformedText>? = null
+
+    /** The most recent render, for drawing and hit-testing. */
+    val rendered: Rendered? get() = cached?.first
+
+    override fun filter(text: AnnotatedString): TransformedText {
+        cached?.let { (previous, previousTransformed) ->
+            if (previous.source == text.text) return previousTransformed
+        }
+        val fresh = MarkdownStyler.render(text.text, colors, knownTitles, active)
+        val map = fresh.map
+        val transformed = TransformedText(
+            fresh.display,
+            object : OffsetMapping {
+                override fun originalToTransformed(offset: Int): Int = map.toTransformed(offset)
+                override fun transformedToOriginal(offset: Int): Int = map.toOriginal(offset)
+            },
         )
+        cached = fresh to transformed
+        return transformed
+    }
 }
 
 object MarkdownStyler {
@@ -56,6 +81,28 @@ object MarkdownStyler {
 
     private class Line(val text: String, val start: Int, val kind: Kind, val lang: String?) {
         val end: Int get() = start + text.length
+    }
+
+    // Everything below is collected in source offsets, then translated once the hidden ranges are known.
+    private class Op(val style: SpanStyle, val start: Int, val end: Int)
+    private class RawBox(val start: Int, val checked: Boolean, val markIndex: Int)
+    private class RawLink(val target: String, val start: Int, val end: Int)
+
+    private class Collector {
+        val ops = ArrayList<Op>()
+        val hidden = ArrayList<IntRange>()
+        val bullets = ArrayList<Int>()
+        val rules = ArrayList<Int>()
+        val boxes = ArrayList<RawBox>()
+        val links = ArrayList<RawLink>()
+    }
+
+    fun lineIndexAt(text: String, offset: Int): Int {
+        var count = 0
+        for (i in 0 until offset.coerceIn(0, text.length)) {
+            if (text[i] == '\n') count++
+        }
+        return count
     }
 
     private fun scan(text: String): List<Line> {
@@ -79,52 +126,57 @@ object MarkdownStyler {
         return out
     }
 
-    /** Horizontal rules outside code, so the editor can draw a real line across the page. */
-    fun ruleLines(text: String): List<RuleLine> =
-        scan(text).withIndex()
-            .filter { (_, l) -> l.kind == Kind.TEXT && RULE.matches(l.text) }
-            .map { (index, l) -> RuleLine(l.start, index) }
-
-    fun lineIndexAt(text: String, offset: Int): Int {
-        var count = 0
-        for (i in 0 until offset.coerceIn(0, text.length)) {
-            if (text[i] == '\n') count++
-        }
-        return count
-    }
-
-    fun style(text: String, c: StrataColors, knownTitles: Set<String>, cursorLine: Int): AnnotatedString {
-        val lines = scan(text)
-        return buildAnnotatedString {
-            append(displayText(text, lines))
-            for ((index, line) in lines.withIndex()) {
-                when (line.kind) {
-                    Kind.FENCE -> addStyle(fenceStyle(c), line.start, line.end)
-                    Kind.CODE -> {
-                        addStyle(codeStyle(c), line.start, line.end)
-                        for (s in CodeHighlighter.spans(line.text, line.lang.orEmpty())) {
-                            addStyle(CodeHighlighter.style(s.kind, c), line.start + s.start, line.start + s.end)
-                        }
+    /**
+     * Renders [text]. Markers (hashes, asterisks, backticks, brackets) are removed from lines outside
+     * [active] and shown dimmed on the lines inside it.
+     */
+    fun render(text: String, c: StrataColors, knownTitles: Set<String>, active: IntRange): Rendered {
+        val out = Collector()
+        for ((index, line) in scan(text).withIndex()) {
+            when (line.kind) {
+                Kind.FENCE -> out.ops.add(Op(fenceStyle(c), line.start, line.end))
+                Kind.CODE -> {
+                    out.ops.add(Op(codeStyle(c), line.start, line.end))
+                    for (s in CodeHighlighter.spans(line.text, line.lang.orEmpty())) {
+                        out.ops.add(Op(CodeHighlighter.style(s.kind, c), line.start + s.start, line.start + s.end))
                     }
-                    Kind.TEXT -> styleLine(line.text, line.start, c, knownTitles, index == cursorLine)
                 }
+                Kind.TEXT -> renderLine(line, index in active, c, knownTitles, out)
             }
         }
-    }
 
-    /** Same length as [text]: list markers are swapped for a bullet character one-for-one. */
-    private fun displayText(text: String, lines: List<Line>): String {
+        val map = OffsetMap(text.length, out.hidden)
         val chars = text.toCharArray()
-        for (l in lines) {
-            if (l.kind != Kind.TEXT) continue
-            if (RULE.matches(l.text) || TODO_ITEM.containsMatchIn(l.text)) continue
-            val m = LIST.find(l.text) ?: continue
-            val marker = m.groupValues[2]
-            if (marker == "-" || marker == "*" || marker == "+") {
-                chars[l.start + m.groupValues[1].length] = BULLET
+        for (p in out.bullets) chars[p] = BULLET
+
+        val display = buildAnnotatedString {
+            append(map.filter(String(chars)))
+            for (op in out.ops) {
+                val s = map.toTransformed(op.start)
+                val e = map.toTransformed(op.end)
+                if (e > s) addStyle(op.style, s, e)
             }
         }
-        return String(chars)
+
+        return Rendered(
+            source = text,
+            display = display,
+            map = map,
+            rules = out.rules.map { map.toTransformed(it) },
+            boxes = out.boxes.map {
+                CheckBox(
+                    start = map.toTransformed(it.start),
+                    end = map.toTransformed(it.start + 3),
+                    checked = it.checked,
+                    markIndex = it.markIndex,
+                )
+            },
+            links = out.links.mapNotNull { l ->
+                val s = map.toTransformed(l.start)
+                val e = map.toTransformed(l.end)
+                if (e > s) LinkSpan(l.target, s, e) else null
+            },
+        )
     }
 
     private fun fenceStyle(c: StrataColors) = SpanStyle(color = c.textFaint, fontFamily = CodeFont)
@@ -137,84 +189,148 @@ object MarkdownStyler {
         fontFeatureSettings = CodeFontFeatures,
     )
 
-    private fun AnnotatedString.Builder.styleLine(
-        line: String,
-        start: Int,
+    private fun renderLine(
+        line: Line,
+        active: Boolean,
         c: StrataColors,
         knownTitles: Set<String>,
-        active: Boolean,
+        out: Collector,
     ) {
+        val text = line.text
+        val base = line.start
         val faint = SpanStyle(color = c.textFaint)
 
-        if (RULE.matches(line)) {
-            // Hidden: the editor draws the line itself. Raw text returns while the cursor is on it.
-            addStyle(SpanStyle(color = if (active) c.textFaint else Color.Transparent), start, start + line.length)
+        // Dimmed while the line is being edited, hidden otherwise.
+        fun mark(from: Int, to: Int) {
+            if (to <= from) return
+            if (active) {
+                out.ops.add(Op(faint, base + from, base + to))
+            } else {
+                out.hidden.add((base + from) until (base + to))
+            }
+        }
+
+        if (RULE.matches(text)) {
+            if (active) {
+                out.ops.add(Op(faint, base, base + text.length))
+            } else {
+                // The editor draws the line itself; the raw dashes become invisible.
+                out.ops.add(Op(SpanStyle(color = Color.Transparent), base, base + text.length))
+                out.rules.add(base)
+            }
             return
         }
 
-        HEADING.find(line)?.let { m ->
-            val level = m.groupValues[1].length
-            val size = when (level) {
+        HEADING.find(text)?.let { m ->
+            val size = when (m.groupValues[1].length) {
                 1 -> 28.sp
                 2 -> 22.sp
                 3 -> 19.sp
                 else -> 17.sp
             }
-            addStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = size), start, start + line.length)
-            addStyle(faint, start, start + level)
+            out.ops.add(Op(SpanStyle(fontWeight = FontWeight.Bold, fontSize = size), base, base + text.length))
+            mark(0, m.value.length)
         }
-        LIST.find(line)?.let { m ->
-            val s = start + m.groupValues[1].length
-            addStyle(SpanStyle(color = c.signal, fontWeight = FontWeight.Bold), s, s + m.groupValues[2].length)
-        }
-        TODO_ITEM.find(line)?.let { m ->
-            val box = m.groups[2]!!.range
-            addStyle(SpanStyle(color = c.signal, fontWeight = FontWeight.Bold), start + box.first, start + box.last + 1)
-            if (line[box.first + 1] != ' ') {
-                addStyle(
-                    SpanStyle(color = c.textFaint, textDecoration = TextDecoration.LineThrough),
-                    start + m.range.last + 1,
-                    start + line.length,
+
+        val todo = TODO_ITEM.find(text)
+        if (todo != null) {
+            val indent = todo.groupValues[1].length
+            val box = todo.groups[2]!!.range
+            val checked = text[box.first + 1] != ' '
+            val afterBox = box.last + 1
+            val textStart = todo.range.last + 1
+            if (active) {
+                out.ops.add(
+                    Op(SpanStyle(color = c.signal, fontWeight = FontWeight.Bold), base + indent, base + afterBox),
+                )
+            } else {
+                // "- " and the space after "]" go away; the three box characters stay as invisible
+                // placeholders and the editor draws the checkbox over them.
+                out.hidden.add((base + indent) until (base + box.first))
+                out.hidden.add((base + afterBox) until (base + textStart))
+                out.ops.add(Op(SpanStyle(color = Color.Transparent), base + box.first, base + afterBox))
+                out.boxes.add(RawBox(base + box.first, checked, base + box.first + 1))
+            }
+            if (checked) {
+                out.ops.add(
+                    Op(
+                        SpanStyle(color = c.textFaint, textDecoration = TextDecoration.LineThrough),
+                        base + textStart,
+                        base + text.length,
+                    ),
+                )
+            }
+        } else {
+            LIST.find(text)?.let { m ->
+                val listMarker = m.groupValues[2]
+                val markerStart = base + m.groupValues[1].length
+                if (!active && listMarker.first() in "-*+") out.bullets.add(markerStart)
+                out.ops.add(
+                    Op(
+                        SpanStyle(color = c.signal, fontWeight = FontWeight.Bold),
+                        markerStart,
+                        markerStart + listMarker.length,
+                    ),
                 )
             }
         }
-        QUOTE.find(line)?.let { m ->
-            addStyle(faint, start, start + m.value.length)
+
+        QUOTE.find(text)?.let { m -> out.ops.add(Op(faint, base, base + m.value.length)) }
+
+        val code = INLINE_CODE.findAll(text).map { it.range }.toList()
+        fun inCode(r: IntRange) = code.any { r.first <= it.last && r.last >= it.first }
+
+        for (m in BOLD.findAll(text)) {
+            if (inCode(m.range)) continue
+            val a = m.range.first
+            val b = m.range.last + 1
+            out.ops.add(Op(SpanStyle(fontWeight = FontWeight.Bold), base + a, base + b))
+            mark(a, a + 2)
+            mark(b - 2, b)
         }
-        for (m in BOLD.findAll(line)) {
-            val a = start + m.range.first
-            val b = start + m.range.last + 1
-            addStyle(SpanStyle(fontWeight = FontWeight.Bold), a, b)
-            addStyle(faint, a, a + 2)
-            addStyle(faint, b - 2, b)
+        for (m in ITALIC.findAll(text)) {
+            if (inCode(m.range)) continue
+            val a = m.range.first
+            val b = m.range.last + 1
+            out.ops.add(Op(SpanStyle(fontStyle = FontStyle.Italic), base + a, base + b))
+            mark(a, a + 1)
+            mark(b - 1, b)
         }
-        for (m in ITALIC.findAll(line)) {
-            val a = start + m.range.first
-            val b = start + m.range.last + 1
-            addStyle(SpanStyle(fontStyle = FontStyle.Italic), a, b)
-            addStyle(faint, a, a + 1)
-            addStyle(faint, b - 1, b)
+        for (m in TagParser.TAG_REGEX.findAll(text)) {
+            if (inCode(m.range) || TagParser.normalize(m.groupValues[1]) == null) continue
+            out.ops.add(Op(SpanStyle(color = c.signal), base + m.range.first, base + m.range.last + 1))
         }
-        for (m in TagParser.TAG_REGEX.findAll(line)) {
-            if (TagParser.normalize(m.groupValues[1]) == null) continue
-            addStyle(SpanStyle(color = c.signal), start + m.range.first, start + m.range.last + 1)
-        }
-        for (m in WikiLinks.REGEX.findAll(line)) {
-            val target = WikiLinks.target(m.groupValues[1]).lowercase()
-            val known = target in knownTitles
-            addStyle(
-                SpanStyle(color = if (known) c.signal else c.warn, textDecoration = TextDecoration.Underline),
-                start + m.range.first,
-                start + m.range.last + 1,
+        for (m in WikiLinks.REGEX.findAll(text)) {
+            if (inCode(m.range)) continue
+            val inner = m.groupValues[1]
+            val target = WikiLinks.target(inner)
+            if (target.isEmpty()) continue
+            val a = m.range.first
+            val b = m.range.last + 1
+            val pipe = inner.indexOf('|')
+            // [[target|alias]] shows only the alias; [[target]] shows the target.
+            val openEnd = if (pipe >= 0) a + 2 + pipe + 1 else a + 2
+            val known = target.lowercase() in knownTitles
+            out.ops.add(
+                Op(
+                    SpanStyle(color = if (known) c.signal else c.warn, textDecoration = TextDecoration.Underline),
+                    base + a,
+                    base + b,
+                ),
             )
+            mark(a, openEnd)
+            mark(b - 2, b)
+            out.links.add(RawLink(target, base + a, base + b))
         }
         // Inline code goes last so it wins over tag and emphasis colours inside backticks.
-        for (m in INLINE_CODE.findAll(line)) {
-            addStyle(
-                SpanStyle(fontFamily = CodeFont, color = c.text, background = c.panel),
-                start + m.range.first,
-                start + m.range.last + 1,
+        for (m in INLINE_CODE.findAll(text)) {
+            val a = m.range.first
+            val b = m.range.last + 1
+            out.ops.add(
+                Op(SpanStyle(fontFamily = CodeFont, color = c.text, background = c.panel), base + a, base + b),
             )
+            mark(a, a + 1)
+            mark(b - 1, b)
         }
     }
 }

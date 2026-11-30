@@ -56,10 +56,17 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
@@ -79,18 +86,25 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.owlforge.strata.domain.TagParser
 import io.owlforge.strata.domain.TimeFormat
-import io.owlforge.strata.domain.WikiLink
-import io.owlforge.strata.domain.WikiLinks
 import io.owlforge.strata.ui.components.HRule
 import io.owlforge.strata.ui.components.IconAction
 import io.owlforge.strata.ui.components.Stamp
 import io.owlforge.strata.ui.components.StrataText
 import io.owlforge.strata.ui.components.tap
 import io.owlforge.strata.ui.theme.Strata
+import io.owlforge.strata.ui.theme.StrataColors
 import kotlinx.coroutines.launch
+
+private val CHECKBOX_SIZE = 20.dp
+private val WORD = Regex("[\\p{L}\\p{N}]+(?:['_-][\\p{L}\\p{N}]+)*")
 
 /** What the link bar shows after tapping a wikilink. [noteId] is null when no such note exists. */
 private data class LinkBarState(val target: String, val noteId: String?)
+
+private sealed interface TapTarget {
+    data class Check(val markIndex: Int) : TapTarget
+    data class Link(val target: String) : TapTarget
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -100,6 +114,7 @@ fun EditorScreen(
     onOpenNote: (String) -> Unit,
 ) {
     val c = Strata.colors
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val knownTitles by vm.knownTitles.collectAsStateWithLifecycle()
 
@@ -117,13 +132,18 @@ fun EditorScreen(
     val bodyFocus = remember { FocusRequester() }
     val imeVisible = WindowInsets.isImeVisible
 
-    val cursorLine = remember(body.text, body.selection.start) {
-        MarkdownStyler.lineIndexAt(body.text, body.selection.start)
+    // Lines being edited keep their raw markdown. With the body unfocused, everything is rendered.
+    val active = remember(body.text, body.selection, bodyFocused) {
+        if (!bodyFocused) {
+            IntRange.EMPTY
+        } else {
+            MarkdownStyler.lineIndexAt(body.text, body.selection.min)..
+                MarkdownStyler.lineIndexAt(body.text, body.selection.max)
+        }
     }
-    val transformation = remember(c, knownTitles, cursorLine) {
-        MarkdownTransformation(c, knownTitles, cursorLine)
+    val transformation = remember(c, knownTitles, active) {
+        MarkdownTransformation(c, knownTitles, active)
     }
-    val rules = remember(body.text) { MarkdownStyler.ruleLines(body.text) }
 
     LaunchedEffect(Unit) {
         if (!loaded) {
@@ -168,18 +188,29 @@ fun EditorScreen(
         }
     }
 
-    val onLinkTap: (Offset) -> Unit = { position ->
-        val current = layout
-        val link = if (current == null) null else linkAt(current, body.text, position)
-        if (link == null) {
-            linkBar = null
-        } else {
-            scope.launch {
-                linkBar = LinkBarState(link.target, vm.findNoteId(link.target))
+    val boxPx = with(density) { CHECKBOX_SIZE.toPx() }
+    val slopPx = with(density) { 8.dp.toPx() }
+
+    val hitTest: (Offset) -> TapTarget? = hit@{ position ->
+        val l = layout ?: return@hit null
+        val r = transformation.rendered ?: return@hit null
+        if (l.layoutInput.text.length != r.display.length) return@hit null
+        checkAt(l, r, position, boxPx, slopPx)?.let { return@hit TapTarget.Check(it.markIndex) }
+        linkAt(l, r, position)?.let { return@hit TapTarget.Link(it.target) }
+        null
+    }
+    val currentHit by rememberUpdatedState(hitTest)
+
+    val onTap: (Offset) -> Unit = { position ->
+        when (val target = hitTest(position)) {
+            is TapTarget.Check -> onBody(EditorActions.toggleTodo(body, target.markIndex))
+            is TapTarget.Link -> scope.launch {
+                linkBar = LinkBarState(target.target, vm.findNoteId(target.target))
             }
+            null -> linkBar = null
         }
     }
-    val currentLinkTap by rememberUpdatedState(onLinkTap)
+    val currentTap by rememberUpdatedState(onTap)
 
     Column(
         Modifier
@@ -264,8 +295,13 @@ fun EditorScreen(
                     .focusRequester(bodyFocus)
                     .padding(horizontal = 16.dp, vertical = 16.dp)
                     // Both modifiers below sit after the padding, so their coordinates match the text layout.
-                    .drawBehind { drawRules(layout, rules, cursorLine, c.textFaint) }
-                    .pointerInput(Unit) { detectTaps { position -> currentLinkTap(position) } },
+                    .drawBehind { drawDecorations(layout, transformation.rendered, c) }
+                    .pointerInput(Unit) {
+                        detectEditorTaps(
+                            consumesDown = { position -> currentHit(position) is TapTarget.Check },
+                            onTap = { position -> currentTap(position) },
+                        )
+                    },
                 textStyle = Strata.type.editorBody,
                 cursorBrush = SolidColor(c.signal),
                 visualTransformation = transformation,
@@ -299,9 +335,7 @@ fun EditorScreen(
                             onOpenNote(id)
                         }
                     },
-                    onCreate = {
-                        vm.createLinked(bar.target) { id -> onOpenNote(id) }
-                    },
+                    onCreate = { vm.createLinked(bar.target) { id -> onOpenNote(id) } },
                     onDismiss = { linkBar = null },
                 )
             }
@@ -318,56 +352,115 @@ fun EditorScreen(
     }
 }
 
+/** Words as a reader counts them: markdown syntax and tags do not count. */
 private fun countWords(text: String): Int =
-    text.split(Regex("\\s+")).count { it.isNotEmpty() }
+    WORD.findAll(text.replace(TagParser.TAG_REGEX, " ")).count()
 
 /** Finds the wikilink under [position], or null. Checks the glyph box so taps beside a link do not count. */
-private fun linkAt(layout: TextLayoutResult, text: String, position: Offset): WikiLink? {
+private fun linkAt(layout: TextLayoutResult, rendered: Rendered, position: Offset): LinkSpan? {
     val length = layout.layoutInput.text.length
-    if (length != text.length) return null // layout is one frame behind the text
-    val links = WikiLinks.find(text)
-    if (links.isEmpty()) return null
+    if (rendered.links.isEmpty() || length != rendered.display.length) return null
     val offset = layout.getOffsetForPosition(position)
     for (index in intArrayOf(offset - 1, offset)) {
         if (index !in 0 until length) continue
         if (!layout.getBoundingBox(index).contains(position)) continue
-        val hit = links.firstOrNull { index in it.range }
+        val hit = rendered.links.firstOrNull { index >= it.start && index < it.end }
         if (hit != null) return hit
     }
     return null
 }
 
-/** Draws a real horizontal line for every "---" line, except the one being edited. */
-private fun DrawScope.drawRules(
-    layout: TextLayoutResult?,
-    rules: List<RuleLine>,
-    cursorLine: Int,
-    color: Color,
-) {
-    val current = layout ?: return
-    val length = current.layoutInput.text.length
-    for (rule in rules) {
-        if (rule.line == cursorLine || rule.offset >= length) continue
-        val box = current.getBoundingBox(rule.offset)
-        val y = (box.top + box.bottom) / 2f
+private fun checkAt(
+    layout: TextLayoutResult,
+    rendered: Rendered,
+    position: Offset,
+    boxPx: Float,
+    slopPx: Float,
+): CheckBox? {
+    val length = layout.layoutInput.text.length
+    for (box in rendered.boxes) {
+        if (box.start >= length) continue
+        val first = layout.getBoundingBox(box.start)
+        val area = Rect(
+            left = first.left - slopPx,
+            top = first.top - slopPx / 2f,
+            right = first.left + boxPx + slopPx,
+            bottom = first.bottom + slopPx / 2f,
+        )
+        if (area.contains(position)) return box
+    }
+    return null
+}
+
+/** Draws horizontal rules and task checkboxes behind the text. Both only exist on lines that are not being edited. */
+private fun DrawScope.drawDecorations(layout: TextLayoutResult?, rendered: Rendered?, c: StrataColors) {
+    val l = layout ?: return
+    val r = rendered ?: return
+    val length = l.layoutInput.text.length
+    if (length != r.display.length) return
+
+    for (offset in r.rules) {
+        if (offset >= length) continue
+        val glyph = l.getBoundingBox(offset)
+        val y = (glyph.top + glyph.bottom) / 2f
         drawLine(
-            color = color,
+            color = c.textFaint,
             start = Offset(0f, y),
             end = Offset(size.width, y),
             strokeWidth = 1.5.dp.toPx(),
         )
     }
+
+    for (box in r.boxes) {
+        if (box.start >= length || box.end > length) continue
+        val first = l.getBoundingBox(box.start)
+        val cell = l.getBoundingBox(box.end - 1).right - first.left
+        val side = minOf(CHECKBOX_SIZE.toPx(), cell)
+        val topLeft = Offset(first.left, (first.top + first.bottom) / 2f - side / 2f)
+        val corner = CornerRadius(4.dp.toPx())
+
+        if (box.checked) {
+            drawRoundRect(color = c.signal, topLeft = topLeft, size = Size(side, side), cornerRadius = corner)
+            val tick = Path().apply {
+                moveTo(topLeft.x + side * 0.24f, topLeft.y + side * 0.52f)
+                lineTo(topLeft.x + side * 0.43f, topLeft.y + side * 0.72f)
+                lineTo(topLeft.x + side * 0.78f, topLeft.y + side * 0.30f)
+            }
+            drawPath(
+                path = tick,
+                color = c.onSignal,
+                style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        } else {
+            drawRoundRect(
+                color = c.textFaint,
+                topLeft = topLeft,
+                size = Size(side, side),
+                cornerRadius = corner,
+                style = Stroke(width = 1.5.dp.toPx()),
+            )
+        }
+    }
 }
 
-/** Reports short taps without consuming anything, so cursor placement and selection keep working. */
-private suspend fun PointerInputScope.detectTaps(onTap: (Offset) -> Unit) {
+/**
+ * Reports short taps. The pointer events are observed before the text field sees them. A tap that
+ * starts on a checkbox is consumed, so toggling a task does not move the cursor.
+ */
+private suspend fun PointerInputScope.detectEditorTaps(
+    consumesDown: (Offset) -> Boolean,
+    onTap: (Offset) -> Unit,
+) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        val consume = consumesDown(down.position)
+        if (consume) down.consume()
         val up = waitForUpOrCancellation(pass = PointerEventPass.Initial)
         if (up != null &&
             (up.position - down.position).getDistance() < viewConfiguration.touchSlop &&
             up.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis
         ) {
+            if (consume) up.consume()
             onTap(up.position)
         }
     }
