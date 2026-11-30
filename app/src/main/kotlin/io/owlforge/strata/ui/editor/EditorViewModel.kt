@@ -6,10 +6,16 @@ import io.owlforge.strata.data.NoteEntity
 import io.owlforge.strata.data.NoteRepository
 import io.owlforge.strata.domain.TagParser
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 @OptIn(FlowPreview::class)
@@ -26,6 +32,12 @@ class EditorViewModel(
     private var last: Pair<String, String>? = null
     private var trashed = false
 
+    /** Lowercase titles of every note, so the editor can tell resolved wikilinks from unresolved ones. */
+    val knownTitles: StateFlow<Set<String>> = repo.titles
+        .map { list -> list.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet() }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
     init {
         viewModelScope.launch {
             edits.debounce(400).collect { (title, body) -> repo.save(id, title, body) }
@@ -34,13 +46,21 @@ class EditorViewModel(
 
     suspend fun load(): NoteEntity? = repo.get(id)
 
+    suspend fun findNoteId(title: String): String? = repo.findIdByTitle(title)
+
+    /** Opens the note called [title], creating it first when it does not exist yet. */
+    fun createLinked(title: String, onReady: (String) -> Unit) {
+        saveNow()
+        viewModelScope.launch { onReady(repo.findOrCreateByTitle(title)) }
+    }
+
     fun onEdited(title: String, body: String) {
         val pair = title to body
         last = pair
         edits.tryEmit(pair)
     }
 
-    /** Called when the app goes to the background: persist immediately instead of waiting for the debounce. */
+    /** Persist immediately instead of waiting for the debounce (app backgrounded, or navigating away). */
     fun saveNow() {
         val pending = last ?: return
         if (trashed || isBlank(pending.first, pending.second)) return

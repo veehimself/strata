@@ -44,6 +44,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import io.owlforge.strata.ui.theme.Strata
 
 @Composable
@@ -68,14 +72,30 @@ fun StrataText(
     BasicText(text = text, modifier = modifier, style = style, maxLines = maxLines, overflow = overflow)
 }
 
-/** Click without a ripple: a quick fade while pressed, in keeping with the flat look. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Modifier.tap(enabled: Boolean = true, onClick: () -> Unit): Modifier {
+fun Modifier.tap(
+    enabled: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
+    onClick: () -> Unit,
+): Modifier {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
+    val haptic = LocalHapticFeedback.current
     return this
         .graphicsLayer { alpha = if (pressed) 0.55f else 1f }
-        .clickable(interactionSource = source, indication = null, enabled = enabled, onClick = onClick)
+        .combinedClickable(
+            interactionSource = source,
+            indication = null,
+            enabled = enabled,
+            onLongClick = onLongClick?.let { handler ->
+                {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    handler()
+                }
+            },
+            onClick = onClick,
+        )
 }
 
 @Composable

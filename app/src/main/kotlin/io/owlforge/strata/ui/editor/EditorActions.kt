@@ -10,6 +10,7 @@ enum class FormatAction(val label: String) {
     LIST("-"),
     TODO("[ ]"),
     CODE("</>"),
+    RULE("---"),
     TAG("#"),
     LINK("[["),
 }
@@ -26,6 +27,11 @@ object EditorActions {
             val s = v.selection.min
             val lead = if (s > 0 && v.text[s - 1] != '\n') "\n" else ""
             insert(v, lead + "```\n\n```\n", cursorBack = 5)
+        }
+        FormatAction.RULE -> {
+            val s = v.selection.min
+            val lead = if (s > 0 && v.text[s - 1] != '\n') "\n" else ""
+            insert(v, lead + "---\n")
         }
         FormatAction.TAG -> insert(v, "#")
         FormatAction.LINK -> insert(v, "[[]]", cursorBack = 2)

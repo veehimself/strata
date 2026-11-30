@@ -2,13 +2,16 @@ package io.owlforge.strata.ui.home
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalOverscrollConfiguration
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -50,10 +54,14 @@ import io.owlforge.strata.ui.components.EmptyState
 import io.owlforge.strata.ui.components.HRule
 import io.owlforge.strata.ui.components.HomeHeader
 import io.owlforge.strata.ui.components.NoteRow
+import io.owlforge.strata.ui.components.SelectionBar
+import io.owlforge.strata.ui.components.SelectionHeader
 import io.owlforge.strata.ui.components.StrataIcon
 import io.owlforge.strata.ui.components.StrataText
 import io.owlforge.strata.ui.components.SyncStatus
+import io.owlforge.strata.ui.components.UndoBar
 import io.owlforge.strata.ui.theme.Strata
+import kotlinx.coroutines.delay
 
 @Composable
 fun HomeScreen(
@@ -61,12 +69,24 @@ fun HomeScreen(
     onOpenNote: (String) -> Unit,
     onNewNote: () -> Unit,
     onSearch: () -> Unit,
+    onSyncStatus: () -> Unit,
     onSettings: () -> Unit,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val c = Strata.colors
+    val selecting = state.selection.isNotEmpty()
 
-    BackHandler(enabled = state.explorerOpen) { vm.toggleExplorer() }
+    BackHandler(enabled = selecting) { vm.clearSelection() }
+    BackHandler(enabled = state.explorerOpen && !selecting) { vm.toggleExplorer() }
+
+    // The undo bar dismisses itself after five seconds; a new delete restarts the timer.
+    LaunchedEffect(state.undoToken) {
+        val token = state.undoToken
+        if (state.undoCount > 0) {
+            delay(5_000)
+            vm.dismissUndo(token)
+        }
+    }
 
     Column(
         Modifier
@@ -74,15 +94,19 @@ fun HomeScreen(
             .background(c.bg)
             .statusBarsPadding(),
     ) {
-        HomeHeader(
-            count = if (state.scope == null) state.total else state.scopeCount,
-            scope = state.scope,
-            explorerOpen = state.explorerOpen,
-            sync = SyncStatus.LOCAL,
-            onToggleExplorer = vm::toggleExplorer,
-            onClearScope = vm::clearScope,
-            onSync = onSettings,
-        )
+        if (selecting) {
+            SelectionHeader(count = state.selection.size, onCancel = vm::clearSelection)
+        } else {
+            HomeHeader(
+                count = if (state.scope == null) state.total else state.scopeCount,
+                scope = state.scope,
+                explorerOpen = state.explorerOpen,
+                sync = SyncStatus.LOCAL,
+                onToggleExplorer = vm::toggleExplorer,
+                onClearScope = vm::clearScope,
+                onSync = onSyncStatus,
+            )
+        }
 
         if (!state.ready) {
             Box(Modifier.weight(1f))
@@ -104,15 +128,40 @@ fun HomeScreen(
                 } else {
                     NotesBody(
                         state = state,
-                        onChip = vm::selectChip,
-                        onOpenNote = onOpenNote,
+                        selecting = selecting,
+                        onAll = vm::clearChips,
+                        onToggleChip = vm::toggleChip,
+                        onRowClick = { id -> if (selecting) vm.toggleSelect(id) else onOpenNote(id) },
+                        onRowLongClick = vm::toggleSelect,
                         onSearch = onSearch,
                     )
                 }
             }
         }
 
-        BottomBar(onSearch = onSearch, onNew = onNewNote, onSettings = onSettings)
+        AnimatedVisibility(
+            visible = state.undoCount > 0 && !selecting,
+            enter = fadeIn(tween(120)) + expandVertically(tween(160)),
+            exit = fadeOut(tween(80)) + shrinkVertically(tween(120)),
+        ) {
+            val noun = if (state.undoCount == 1) "NOTE" else "NOTES"
+            UndoBar(
+                message = "${state.undoCount.toString().padStart(2, '0')} $noun DELETED",
+                onUndo = vm::undoDelete,
+            )
+        }
+
+        if (selecting) {
+            val allPinned = state.rows.filter { it.id in state.selection }.all { it.pinned }
+            SelectionBar(
+                pinLabel = if (allPinned) "UNPIN" else "PIN",
+                onSelectAll = vm::selectAll,
+                onPin = vm::pinSelected,
+                onDelete = vm::deleteSelected,
+            )
+        } else {
+            BottomBar(onSearch = onSearch, onNew = onNewNote, onSettings = onSettings)
+        }
     }
 }
 
@@ -120,19 +169,23 @@ fun HomeScreen(
 @Composable
 private fun NotesBody(
     state: HomeState,
-    onChip: (String?) -> Unit,
-    onOpenNote: (String) -> Unit,
+    selecting: Boolean,
+    onAll: () -> Unit,
+    onToggleChip: (String) -> Unit,
+    onRowClick: (String) -> Unit,
+    onRowLongClick: (String) -> Unit,
     onSearch: () -> Unit,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val currentOnSearch by rememberUpdatedState(onSearch)
+    val currentSelecting by rememberUpdatedState(selecting)
     val triggerPx = with(density) { 96.dp.toPx() }
 
     val pull = remember(triggerPx) {
         PullToSearchState(
             triggerPx = triggerPx,
-            onTrigger = { currentOnSearch() },
+            onTrigger = { if (!currentSelecting) currentOnSearch() },
             onArmed = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
         )
     }
@@ -144,7 +197,12 @@ private fun NotesBody(
 
     Column(Modifier.fillMaxSize().nestedScroll(pull)) {
         if (state.chips.isNotEmpty()) {
-            ChipRow(chips = state.chips, selected = state.chip, onSelect = onChip)
+            ChipRow(
+                chips = state.chips,
+                anySelected = state.chips.any { it.selected },
+                onAll = onAll,
+                onToggle = onToggleChip,
+            )
             HRule()
         }
         PullReveal(heightPx = shown, armed = pull.armed)
@@ -162,7 +220,7 @@ private fun NotesBody(
                             hint = if (state.total == 0) {
                                 "Pull down to search. Tap + NEW to write. Use #tags as folders."
                             } else {
-                                "No notes match this folder."
+                                "No notes match this filter."
                             },
                             modifier = Modifier.fillParentMaxHeight(0.9f),
                         )
@@ -172,8 +230,11 @@ private fun NotesBody(
                         NoteRow(
                             row = row,
                             tagActive = state.scope != null,
-                            onClick = { onOpenNote(row.id) },
+                            onClick = { onRowClick(row.id) },
                             modifier = Modifier.animateItem(),
+                            selectionMode = selecting,
+                            selected = row.id in state.selection,
+                            onLongClick = { onRowLongClick(row.id) },
                         )
                     }
                 }
@@ -183,18 +244,26 @@ private fun NotesBody(
 }
 
 @Composable
-private fun ChipRow(chips: List<ChipItem>, selected: String?, onSelect: (String?) -> Unit) {
+private fun ChipRow(
+    chips: List<ChipItem>,
+    anySelected: Boolean,
+    onAll: () -> Unit,
+    onToggle: (String) -> Unit,
+) {
     LazyRow(
         modifier = Modifier.fillMaxWidth().height(56.dp),
         contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        item(key = "all") {
-            ChipButton(label = "ALL", selected = selected == null, onClick = { onSelect(null) })
+        // ALL is active only when no tag is selected, and tapping it while active does nothing.
+        item(key = "chip-all") {
+            ChipButton(label = "ALL", selected = !anySelected, onClick = { if (anySelected) onAll() })
         }
-        items(chips, key = { it.path }) { chip ->
-            ChipButton(label = chip.name, selected = selected == chip.path, onClick = { onSelect(chip.path) })
+        items(chips, key = { "tag-${it.name}" }) { chip ->
+            Box(Modifier.animateItem()) {
+                ChipButton(label = chip.name, selected = chip.selected, onClick = { onToggle(chip.name) })
+            }
         }
     }
 }

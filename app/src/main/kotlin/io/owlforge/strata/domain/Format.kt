@@ -13,16 +13,19 @@ data class RowPreview(
     val code: String?,
 )
 
-/** Turns the first 400 characters of a note into a plain-text preview plus an optional code snippet. */
+/** Turns the first 400 characters of a note into a short multi-line preview plus an optional code snippet. */
 object Preview {
+    private const val MAX_LINES = 4
+
     private val WIKILINK = Regex("\\[\\[([^\\]]+)\\]\\]")
-    private val LINE_MARKER = Regex("^\\s*(#{1,6}|>|[-*+])\\s+")
-    private val SPACES = Regex("\\s+")
+    private val HEADING_OR_QUOTE = Regex("^\\s*(#{1,6}|>)\\s+")
+    private val LIST_MARKER = Regex("^\\s*[-*+]\\s+")
+    private val INLINE_SPACES = Regex("[ \\t]+")
 
     fun build(body: String): RowPreview {
         var lang: String? = null
         val code = ArrayList<String>()
-        val prose = StringBuilder()
+        val lines = ArrayList<String>()
         var inFence = false
         var firstDone = false
 
@@ -46,15 +49,11 @@ object Preview {
                 continue
             }
             val clean = cleanLine(raw)
-            if (clean.isNotEmpty()) {
-                if (prose.isNotEmpty()) prose.append(' ')
-                prose.append(clean)
-            }
-            if (prose.length >= 200) break
+            if (clean.isNotEmpty() && lines.size < MAX_LINES) lines.add(clean)
         }
 
         return RowPreview(
-            text = prose.toString().take(180),
+            text = lines.joinToString("\n").take(240),
             codeLang = if (code.isEmpty()) null else lang,
             code = if (code.isEmpty()) null else code.joinToString("\n"),
         )
@@ -64,13 +63,13 @@ object Preview {
         line
             .replace(TagParser.TAG_REGEX, " ")
             .replace(WIKILINK) { it.groupValues[1] }
-            .replace(LINE_MARKER, "")
+            .replace(HEADING_OR_QUOTE, "")
+            .replace(LIST_MARKER, "\u2022 ")
             .replace("**", "")
             .replace("`", "")
-            .replace(SPACES, " ")
+            .replace(INLINE_SPACES, " ")
             .trim()
 }
-
 object TimeFormat {
     private val MONTH_DAY: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM dd", Locale.ENGLISH)
 

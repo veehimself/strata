@@ -12,6 +12,8 @@ class NoteRepository(private val db: AppDatabase) {
 
     val summaries: Flow<List<NoteSummary>> = dao.observeSummaries()
     val tags: Flow<List<NoteTagEntity>> = dao.observeTags()
+    val titles: Flow<List<String>> = dao.observeTitles()
+    val versions: Flow<List<NoteVersion>> = dao.observeVersions()
 
     fun search(query: SearchQuery): Flow<List<NoteSummary>> =
         dao.search(buildSearchSql(query, TimeFormat.startOfToday()))
@@ -19,6 +21,11 @@ class NoteRepository(private val db: AppDatabase) {
     suspend fun get(id: String): NoteEntity? = dao.get(id)
 
     suspend fun count(): Int = dao.count()
+
+    suspend fun findIdByTitle(title: String): String? = dao.findIdByTitle(title.trim())
+
+    suspend fun findOrCreateByTitle(title: String): String =
+        findIdByTitle(title) ?: create(title = title.trim())
 
     suspend fun create(title: String = "", initialBody: String = ""): String {
         val id = UUID.randomUUID().toString()
@@ -58,7 +65,14 @@ class NoteRepository(private val db: AppDatabase) {
         db.withTransaction {
             val existing = dao.get(id) ?: return@withTransaction
             if (existing.title == title && existing.body == body) return@withTransaction
-            dao.upsert(existing.copy(title = title, body = body, updatedAt = System.currentTimeMillis()))
+            dao.upsert(
+                existing.copy(
+                    title = title,
+                    body = body,
+                    updatedAt = System.currentTimeMillis(),
+                    version = existing.version + 1,
+                ),
+            )
             dao.clearTags(id)
             dao.insertTags(TagParser.extract(body).map { NoteTagEntity(id, it) })
         }
@@ -66,7 +80,24 @@ class NoteRepository(private val db: AppDatabase) {
 
     suspend fun setPinned(id: String, pinned: Boolean) = dao.setPinned(id, pinned)
 
+    suspend fun setPinnedAll(ids: List<String>, pinned: Boolean) {
+        ids.chunked(CHUNK).forEach { dao.setPinnedAll(it, pinned) }
+    }
+
     suspend fun trash(id: String) = dao.trash(id, System.currentTimeMillis())
 
+    suspend fun trashAll(ids: List<String>) {
+        val now = System.currentTimeMillis()
+        ids.chunked(CHUNK).forEach { dao.trashAll(it, now) }
+    }
+
+    suspend fun restoreAll(ids: List<String>) {
+        ids.chunked(CHUNK).forEach { dao.restoreAll(it) }
+    }
+
     suspend fun deleteForever(id: String) = dao.deleteForever(id)
+
+    private companion object {
+        const val CHUNK = 500 // stays well under SQLite's bind-variable limit
+    }
 }

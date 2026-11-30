@@ -9,6 +9,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import io.owlforge.strata.data.DeviceIdentity
+import io.owlforge.strata.data.NoPeers
+import io.owlforge.strata.data.PeerStore
 
 class StrataApp : Application() {
     lateinit var container: AppContainer
@@ -24,10 +27,10 @@ class StrataApp : Application() {
 class AppContainer(context: Context) {
     private val database = AppDatabase.build(context)
 
-    /** Lives as long as the process; used for work that must outlive a screen (final saves). */
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
     val notes = NoteRepository(database)
+    val device = DeviceIdentity(context)
+    val peers: PeerStore = NoPeers
 
     init {
         if (BuildConfig.DEBUG) {

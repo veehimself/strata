@@ -23,11 +23,14 @@ import io.owlforge.strata.ui.home.HomeViewModel
 import io.owlforge.strata.ui.search.SearchScreen
 import io.owlforge.strata.ui.search.SearchViewModel
 import io.owlforge.strata.ui.settings.SettingsScreen
+import io.owlforge.strata.ui.sync.SyncStatusScreen
+import io.owlforge.strata.ui.sync.SyncStatusViewModel
 
 object Route {
     const val HOME = "home"
     const val SEARCH = "search"
     const val SETTINGS = "settings"
+    const val SYNC = "sync"
     const val EDITOR = "editor/{id}"
     fun editor(id: String) = "editor/$id"
 }
@@ -54,7 +57,8 @@ fun StrataNav() {
                 onOpenNote = { id -> nav.navigate(Route.editor(id)) },
                 onNewNote = { vm.createNote { id -> nav.navigate(Route.editor(id)) } },
                 onSearch = { nav.navigate(Route.SEARCH) { launchSingleTop = true } },
-                onSettings = { nav.navigate(Route.SETTINGS) },
+                onSyncStatus = { nav.navigate(Route.SYNC) { launchSingleTop = true } },
+                onSettings = { nav.navigate(Route.SETTINGS) { launchSingleTop = true } },
             )
         }
 
@@ -87,7 +91,20 @@ fun StrataNav() {
                     initializer { EditorViewModel(id, container.notes, container.appScope) }
                 },
             )
-            EditorScreen(vm = vm, onBack = { nav.popBackStack() })
+            EditorScreen(
+                vm = vm,
+                onBack = { nav.popBackStack() },
+                onOpenNote = { target -> nav.navigate(Route.editor(target)) },
+            )
+        }
+
+        composable(Route.SYNC) {
+            val vm: SyncStatusViewModel = viewModel(
+                factory = viewModelFactory {
+                    initializer { SyncStatusViewModel(container.notes, container.device, container.peers) }
+                },
+            )
+            SyncStatusScreen(vm = vm, onBack = { nav.popBackStack() })
         }
 
         composable(Route.SETTINGS) {
